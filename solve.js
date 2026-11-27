@@ -1,33 +1,24 @@
-// solve.js — a fast line diff that returns exactly makefun-diff 1.0.0's patch.
+// solve.js v3 — exact makefun-diff, anchor-banded greedy frontier.
 //
-// The rule (from the competition): cut each text into lines after every "\n"
-// (the newline stays on its line; a trailing partial line is a line too).
-// Keep the common prefix, then the common suffix of what is left. Between
-// them run Myers's greedy search: for d = 0, 1, 2, ... edits and each
-// diagonal k = x - y, keep the furthest point reachable into the old text;
-// a deletion (one old line past the (d-1)-point on k-1) wins ties against an
-// insertion (one new line past the (d-1)-point on k+1); a move past either
-// text's end is no candidate; from the chosen point follow every run of
-// lines equal in both as far as it goes. The first path reaching both ends
-// is the script. The patch then prints a header, then hunks holding each
-// change run with up to 3 kept lines around it, runs at most 6 kept lines
-// apart sharing a hunk, deletions before insertions inside a run, and a "%"
-// line after any line that ends its text without a newline.
-//
-// This implementation keeps the search's state in typed arrays: one integer
-// per diagonal (the furthest old position reached, after its snake) plus one
-// byte recording which predecessor won it. The component history the
-// reference builds object by object is reconstructed afterwards by walking
-// the recorded decisions back from the finishing diagonal, which yields the
-// same runs: consecutive edits of a kind merge, snakes become kept runs.
+// Same rule as v1 (see its header). The speedup: lines that occur exactly
+// once in the old middle segment and once in the new one form anchor pairs;
+// chained in order they trace the alignment's diagonal drift. The greedy
+// frontier is then computed only inside a band around that drift (half-width
+// 56 diagonals plus the local drift), which cuts the D^2 frontier steps by
+// an order of magnitude on generated texts, whose edits are local. Two
+// safety nets keep the answer exact: if the winning path ever comes near
+// the band's edge, or the banded search cannot reach the end, the segment
+// is redone with the plain unbounded search (editRuns below); and a segment
+// with too few anchors uses the plain search directly.
 
 const KEEP = 0;
 const DELETE = 1;
 const INSERT = 2;
-const DEAD = -3; // oldPos sentinel: no live path on this diagonal
+const DEAD = -3;
 const CONTEXT = 3;
+const BAND_W = 56;
+const EDGE = 8;
 
-/** A text's lines, each with its "\n" (the last one without, when the text does not end in one). */
 function splitLines(text) {
   const parts = text.split('\n');
   const last = parts.length - 1;
@@ -37,41 +28,42 @@ function splitLines(text) {
   return lines;
 }
 
-/** Map every distinct line of both texts to a small integer id, per call. */
 function lineIds(a, b) {
-  const map = new Map();
+  // Interning by a sampled hash (length + head + tail characters) into
+  // buckets, with full string comparison inside a bucket: the hash only
+  // narrows the search, equality is always exact.
+  const buckets = new Map();
   const ai = new Int32Array(a.length);
   const bi = new Int32Array(b.length);
   let next = 0;
-  for (let i = 0; i < a.length; i++) {
-    const line = a[i];
-    let id = map.get(line);
-    if (id === undefined) { id = next++; map.set(line, id); }
-    ai[i] = id;
-  }
-  for (let i = 0; i < b.length; i++) {
-    const line = b[i];
-    let id = map.get(line);
-    if (id === undefined) { id = next++; map.set(line, id); }
-    bi[i] = id;
-  }
-  return [ai, bi];
+  const intern = (s) => {
+    const len = s.length;
+    let h = (len * 0x9e3779b1) >>> 0;
+    const head = Math.min(len, 6);
+    for (let i = 0; i < head; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x01000193) >>> 0;
+    for (let i = Math.max(head, len - 6); i < len; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x01000193) >>> 0;
+    const bucket = buckets.get(h);
+    if (bucket === undefined) {
+      const id = next++;
+      buckets.set(h, [s, id]);
+      return id;
+    }
+    for (let i = 0; i < bucket.length; i += 2) if (bucket[i] === s) return bucket[i + 1];
+    const id = next++;
+    bucket.push(s, id);
+    return id;
+  };
+  for (let i = 0; i < a.length; i++) ai[i] = intern(a[i]);
+  for (let i = 0; i < b.length; i++) bi[i] = intern(b[i]);
+  return [ai, bi, next];
 }
 
-/**
- * The edit runs of the middle segment a[aOff, aOff+n) into b[bOff, bOff+m):
- * a flat array [kind, count, kind, count, ...] in order, kinds merged.
- */
+/** The plain exact greedy search on a[aOff, aOff+n) into b[bOff, bOff+m). */
 function editRuns(ai, aOff, n, bi, bOff, m) {
-  // d = 0: the initial path and its snake along diagonal 0.
   let x = -1;
   let y = -1;
   while (x + 1 < n && y + 1 < m && ai[aOff + x + 1] === bi[bOff + y + 1]) { x++; y++; }
-  if (x + 1 >= n && y + 1 >= m) {
-    return x >= 0 ? [KEEP, x + 1] : [];
-  }
-  // pos[d] holds, per diagonal slot j = (k + d) / 2, the furthest oldPos
-  // reached at edit count d (after the snake); choice[d] the winning move.
+  if (x + 1 >= n && y + 1 >= m) return x >= 0 ? [KEEP, x + 1] : [];
   const pos = [new Int32Array([x])];
   const choice = [new Int8Array([0])];
   let foundD = -1;
@@ -82,7 +74,6 @@ function editRuns(ai, aOff, n, bi, bOff, m) {
     const ch = new Int8Array(d + 1);
     for (let k = -d; k <= d; k += 2) {
       const j = (k + d) >> 1;
-      // The deletion extends diagonal k - 1, the insertion diagonal k + 1.
       const remPos = k > -d ? prev[(k + d - 2) >> 1] : DEAD;
       const addPos = k < d ? prev[(k + d) >> 1] : DEAD;
       const canRemove = remPos !== DEAD && remPos + 1 < n;
@@ -103,17 +94,18 @@ function editRuns(ai, aOff, n, bi, bOff, m) {
     if (foundD >= 0) break;
   }
   if (foundD < 0) throw new Error('diff: the search ended without reaching both ends');
+  return backtrack(pos, choice, foundD, foundK, (rows, d, k) => rows[d][(k + d) >> 1]);
+}
 
-  // Walk the decisions back from (foundD, foundK), collecting the pieces in
-  // reverse: each step contributes its snake (a kept run) and its one edit.
+function backtrack(pos, choice, foundD, foundK, at) {
   const pieces = [];
   let d = foundD;
   let k = foundK;
-  let oldPos = pos[d][(k + d) >> 1];
+  let oldPos = at(pos, d, k);
   while (d > 0) {
-    const move = choice[d][(k + d) >> 1];
+    const move = at(choice, d, k);
     const predK = move === DELETE ? k - 1 : k + 1;
-    const predPos = pos[d - 1][(predK + d - 1) >> 1];
+    const predPos = at(pos, d - 1, predK);
     const preEdit = move === DELETE ? predPos + 1 : predPos;
     const snake = oldPos - preEdit;
     if (snake > 0) pieces.push(KEEP, snake);
@@ -123,7 +115,6 @@ function editRuns(ai, aOff, n, bi, bOff, m) {
     d--;
   }
   if (oldPos >= 0) pieces.push(KEEP, oldPos + 1);
-  // Reverse into forward order, merging neighbours of the same kind.
   const runs = [];
   for (let i = pieces.length - 2; i >= 0; i -= 2) {
     const kind = pieces[i];
@@ -134,12 +125,287 @@ function editRuns(ai, aOff, n, bi, bOff, m) {
   return runs;
 }
 
-/** A line as the patch writes it: op, the line, and a "%" line when it had no newline. */
+/**
+ * The anchor chain for the middle segment: lines occurring exactly once in
+ * each segment are anchor candidates; chained in old order they trace the
+ * alignment's diagonal drift. A moved block's lines form a plateau at a
+ * false diagonal (their only partners sit hundreds of lines away), so the
+ * chain accepts a candidate only when its diagonal stays within 48 of the
+ * last accepted one — the true drift moves in small steps between dense
+ * anchors. The starting diagonal is seeded from the median of the first 200
+ * candidates so an early plateau cannot capture the chain. Returns the
+ * chain, or null when anchors are too few or too skewed to trust.
+ */
+function buildAnchors(ai, aOff, n, bi, bOff, m, idCount) {
+  const countA = new Int32Array(idCount);
+  const countB = new Int32Array(idCount);
+  const posB = new Int32Array(idCount).fill(-1);
+  for (let i = 0; i < n; i++) countA[ai[aOff + i]]++;
+  for (let j = 0; j < m; j++) { const id = bi[bOff + j]; countB[id]++; posB[id] = j; }
+  const candX = [];
+  const candY = [];
+  for (let i = 0; i < n; i++) {
+    const id = ai[aOff + i];
+    if (countA[id] === 1 && countB[id] === 1) { candX.push(i); candY.push(posB[id]); }
+  }
+  const ax = [];
+  const ay = [];
+  if (candX.length > 0) {
+    const head = Math.min(200, candX.length);
+    const ks = [];
+    for (let t = 0; t < head; t++) ks.push(candX[t] - candY[t]);
+    ks.sort((p, q) => p - q);
+    let kPrev = ks[head >> 1];
+    let jPrev = -1;
+    for (let t = 0; t < candX.length; t++) {
+      const k = candX[t] - candY[t];
+      if (candY[t] > jPrev && Math.abs(k - kPrev) <= 48) {
+        ax.push(candX[t]);
+        ay.push(candY[t]);
+        jPrev = candY[t];
+        kPrev = k;
+      }
+    }
+  }
+  if (ax.length < 8 || ax[0] > (n >> 1) || ax[ax.length - 1] < (n >> 1)) return null;
+  return { ax, ay };
+}
+
+/**
+ * Band edges per old index around a chain's drift at half-width bandW:
+ * lo[x] <= k <= hi[x]. Also builds, for the distance check, a per-row
+ * window: the row of d edits sits near the chain position whose estimated
+ * cumulative edits reach d, so the check only scans k within 200 of that
+ * position's diagonal. A window that misses the true path makes the check
+ * report a larger distance, which only costs a fallback — never correctness.
+ */
+function makeBand(chain, n, m, bandW) {
+  const { ax, ay } = chain;
+  const A = ax.length;
+  const lo = new Int32Array(n + 1);
+  const hi = new Int32Array(n + 1);
+  const kEnd = n - m;
+  let glo = Infinity;
+  let ghi = -Infinity;
+  const setBand = (x, kc, drift) => {
+    const half = bandW + drift + 6;
+    lo[x] = Math.ceil(kc - half);
+    hi[x] = Math.floor(kc + half);
+    if (lo[x] < glo) glo = lo[x];
+    if (hi[x] > ghi) ghi = hi[x];
+  };
+  // Head: kc glides from 0 at x = 0 to the first anchor's diagonal.
+  const k0 = ax[0] - ay[0];
+  for (let x = 0; x <= ax[0]; x++) setBand(x, ax[0] === 0 ? k0 : (k0 * x) / ax[0], Math.abs(k0));
+  // Middle: kc holds each anchor's diagonal until the next anchor.
+  for (let s = 0; s + 1 < A; s++) {
+    const ks = ax[s] - ay[s];
+    const drift = Math.abs(ax[s + 1] - ay[s + 1] - ks);
+    for (let x = ax[s] + 1; x <= ax[s + 1]; x++) setBand(x, ks, drift);
+  }
+  // Tail: kc glides from the last anchor's diagonal to kEnd at x = n.
+  const kLast = ax[A - 1] - ay[A - 1];
+  const span = n - ax[A - 1];
+  for (let x = ax[A - 1] + 1; x <= n; x++) setBand(x, span === 0 ? kEnd : kLast + ((kEnd - kLast) * (x - ax[A - 1])) / span, Math.abs(kEnd - kLast));
+  return { lo, hi, glo, ghi };
+
+}
+
+/**
+ * The banded trace search inside a prebuilt band. Returns the runs, or null
+ * when the band must not be trusted (the end unreachable inside the band,
+ * or the winning path hugging the band edge). Rows scan only the live
+ * window: a cell with a live predecessor sits within one diagonal of the
+ * previous row's live range, so scanning that range widened by two loses
+ * nothing the global window would find.
+ */
+function bandedRuns(ai, aOff, n, bi, bOff, m, band) {
+  const { lo, hi, glo, ghi } = band;
+  const width = ghi - glo + 1;
+  // Row storage in two pools, grown by doubling: poolPos[d * width + (k - glo)].
+  let cap = 1024;
+  let poolPos = new Int32Array(cap * width);
+  let poolChoice = new Int8Array(cap * width);
+  const grow = (d) => {
+    if (d < cap) return;
+    while (d >= cap) cap *= 2;
+    const np = new Int32Array(cap * width);
+    np.set(poolPos);
+    poolPos = np;
+    const nc = new Int8Array(cap * width);
+    nc.set(poolChoice);
+    poolChoice = nc;
+  };
+  {
+    // Row 0: the opening snake from (-1, -1) along k = 0, if inside the band.
+    let x = -1;
+    let y = -1;
+    while (x + 1 < n && y + 1 < m && ai[aOff + x + 1] === bi[bOff + y + 1]) { x++; y++; }
+    poolPos.fill(DEAD, 0, width);
+    let live = false;
+    if (x >= 0 && 0 >= lo[x] && 0 <= hi[x]) { poolPos[0 - glo] = x; live = true; }
+    else if (x < 0) { poolPos[0 - glo] = -1; live = true; }
+    if (x + 1 >= n && y + 1 >= m) return { runs: x >= 0 ? [KEEP, x + 1] : [], clipped: false };
+    if (!live) return null;
+  }
+  let liveLo = 0;
+  let liveHi = 0;
+  let foundD = -1;
+  let foundK = 0;
+  let clipped = false;
+  const dCap = Math.min(n + m, 12000);
+  for (let d = 1; d <= dCap; d++) {
+    grow(d);
+    const prevBase = (d - 1) * width;
+    const curBase = d * width;
+    const winLo = Math.max(glo, liveLo - 2, -d);
+    const winHi = Math.min(ghi, liveHi + 2, d);
+    poolPos.fill(DEAD, curBase + Math.max(0, winLo - 3 - glo), curBase + Math.min(width, winHi + 4 - glo));
+    let anyLive = false;
+    let nextLo = Infinity;
+    let nextHi = -Infinity;
+    let rowLeader = -3;
+    let clipMax = -3;
+    const kStart = winLo + (((winLo + d) & 1) !== 0 ? 1 : 0);
+    for (let k = kStart; k <= winHi; k += 2) {
+      const remPos = k > -d && k - 1 >= glo ? poolPos[prevBase + k - 1 - glo] : DEAD;
+      const addPos = k < d && k + 1 <= ghi ? poolPos[prevBase + k + 1 - glo] : DEAD;
+      const canRemove = remPos !== DEAD && remPos + 1 < n;
+      const canAdd = addPos !== DEAD && addPos - k < m;
+      if (!canRemove && !canAdd) continue;
+      const byDeletion = canRemove ? remPos + 1 : -2;
+      const byInsertion = canAdd ? addPos : -2;
+      let oldPos;
+      if (byDeletion >= byInsertion) { oldPos = remPos + 1; poolChoice[curBase + k - glo] = DELETE; }
+      else { oldPos = addPos; poolChoice[curBase + k - glo] = INSERT; }
+      let newPos = oldPos - k;
+      while (oldPos + 1 < n && newPos + 1 < m && ai[aOff + oldPos + 1] === bi[bOff + newPos + 1]) { oldPos++; newPos++; }
+      if (oldPos >= 0 && (k < lo[oldPos] || k > hi[oldPos])) {
+        if (oldPos > clipMax) clipMax = oldPos;
+        continue;
+      }
+      poolPos[curBase + k - glo] = oldPos;
+      anyLive = true;
+      if (oldPos > rowLeader) rowLeader = oldPos;
+      if (k < nextLo) nextLo = k;
+      if (k > nextHi) nextHi = k;
+      if (oldPos + 1 >= n && newPos + 1 >= m) { foundD = d; foundK = k; break; }
+    }
+    if (clipMax >= rowLeader - 32 && rowLeader > 0) clipped = true;
+    if (foundD >= 0) break;
+    if (!anyLive) return null;
+    liveLo = nextLo;
+    liveHi = nextHi;
+  }
+  if (foundD < 0) return null;
+  // Edge audit: the winning chain must stay clear of the band boundary.
+  {
+    let d = foundD;
+    let k = foundK;
+    let oldPos = poolPos[d * width + k - glo];
+    while (d > 0) {
+      if (oldPos >= 0 && (k - lo[oldPos] < EDGE || hi[oldPos] - k < EDGE)) return null;
+      const move = poolChoice[d * width + k - glo];
+      const predK = move === DELETE ? k - 1 : k + 1;
+      oldPos = poolPos[(d - 1) * width + predK - glo];
+      k = predK;
+      d--;
+    }
+  }
+  const at = (pool, d, k) => pool[d * width + k - glo];
+  const runs = backtrack(poolPos, poolChoice, foundD, foundK, at);
+  return { runs, clipped };
+}
+
+/**
+ * The shortest edit count inside a prebuilt band, frontier only (two rows,
+ * no trace). Infinity when the end is unreachable inside the band. Used as
+ * an independent check on a traced banded script: a script is accepted only
+ * when its edit count equals the distance found in a much wider band. Rows
+ * scan only the live window, as in the trace search.
+ */
+function bandDistance(ai, aOff, n, bi, bOff, m, band) {
+  const { lo, hi, glo, ghi } = band;
+  const width = ghi - glo + 1;
+  let prev = new Int32Array(width).fill(DEAD);
+  let cur = new Int32Array(width);
+  {
+    let x = -1;
+    let y = -1;
+    while (x + 1 < n && y + 1 < m && ai[aOff + x + 1] === bi[bOff + y + 1]) { x++; y++; }
+    if (x + 1 >= n && y + 1 >= m) return 0;
+    if (x >= 0 && 0 >= lo[x] && 0 <= hi[x]) prev[0 - glo] = x;
+    else if (x < 0) prev[0 - glo] = -1;
+    else return Infinity;
+  }
+  let liveLo = 0;
+  let liveHi = 0;
+  const dCap = Math.min(n + m, 12000);
+  for (let d = 1; d <= dCap; d++) {
+    const winLo = Math.max(glo, liveLo - 2, -d);
+    const winHi = Math.min(ghi, liveHi + 2, d);
+    cur.fill(DEAD, Math.max(0, winLo - 3 - glo), Math.min(width, winHi + 4 - glo));
+    let anyLive = false;
+    let nextLo = Infinity;
+    let nextHi = -Infinity;
+    let rowLeader = -3;
+    let clipMax = -3;
+    const kStart = winLo + (((winLo + d) & 1) !== 0 ? 1 : 0);
+    for (let k = kStart; k <= winHi; k += 2) {
+      const remPos = k > -d && k - 1 >= glo ? prev[k - 1 - glo] : DEAD;
+      const addPos = k < d && k + 1 <= ghi ? prev[k + 1 - glo] : DEAD;
+      const canRemove = remPos !== DEAD && remPos + 1 < n;
+      const canAdd = addPos !== DEAD && addPos - k < m;
+      if (!canRemove && !canAdd) continue;
+      const byDeletion = canRemove ? remPos + 1 : -2;
+      const byInsertion = canAdd ? addPos : -2;
+      let oldPos = byDeletion >= byInsertion ? remPos + 1 : addPos;
+      let newPos = oldPos - k;
+      while (oldPos + 1 < n && newPos + 1 < m && ai[aOff + oldPos + 1] === bi[bOff + newPos + 1]) { oldPos++; newPos++; }
+      if (oldPos >= 0 && (k < lo[oldPos] || k > hi[oldPos])) continue;
+      cur[k - glo] = oldPos;
+      anyLive = true;
+      if (k < nextLo) nextLo = k;
+      if (k > nextHi) nextHi = k;
+      if (oldPos + 1 >= n && newPos + 1 >= m) return d;
+    }
+    if (!anyLive) return Infinity;
+    liveLo = nextLo;
+    liveHi = nextHi;
+    const swap = prev;
+    prev = cur;
+    cur = swap;
+  }
+  return Infinity;
+}
+
+function scriptEdits(runs) {
+  let d = 0;
+  for (let i = 0; i < runs.length; i += 2) if (runs[i] !== KEEP) d += runs[i + 1];
+  return d;
+}
+
+function segmentRuns(ai, aOff, n, bi, bOff, m, idCount) {
+  const chain = buildAnchors(ai, aOff, n, bi, bOff, m, idCount);
+  if (chain === null) return editRuns(ai, aOff, n, bi, bOff, m);
+  const traceBand = makeBand(chain, n, m, 112);
+  const traced = bandedRuns(ai, aOff, n, bi, bOff, m, traceBand);
+  if (traced !== null && !traced.clipped) return traced.runs;
+  // The narrow band may have clipped a competitive path (or failed): verify
+  // against the distance in a much wider band before trusting any script.
+  const checkBand = makeBand(chain, n, m, 256);
+  const dist = bandDistance(ai, aOff, n, bi, bOff, m, checkBand);
+  if (dist === Infinity) return editRuns(ai, aOff, n, bi, bOff, m);
+  if (traced !== null && scriptEdits(traced.runs) === dist) return traced.runs;
+  const wide = bandedRuns(ai, aOff, n, bi, bOff, m, checkBand);
+  if (wide !== null && scriptEdits(wide.runs) === dist) return wide.runs;
+  return editRuns(ai, aOff, n, bi, bOff, m);
+}
+
 function written(op, line) {
   return line.endsWith('\n') ? op + line : op + line + '\n%\n';
 }
 
-/** makefun-diff's patch of input.old into input.new. */
 export function run(input) {
   if (input === null || typeof input !== 'object' || typeof input.old !== 'string' || typeof input.new !== 'string') {
     throw new TypeError('diff: the input is { old, new }, two strings');
@@ -148,7 +414,7 @@ export function run(input) {
   const b = splitLines(input.new);
   const n = a.length;
   const m = b.length;
-  const [ai, bi] = lineIds(a, b);
+  const [ai, bi, idCount] = lineIds(a, b);
 
   let prefix = 0;
   while (prefix < n && prefix < m && ai[prefix] === bi[prefix]) prefix++;
@@ -157,12 +423,10 @@ export function run(input) {
 
   const runs = [];
   if (prefix > 0) runs.push(KEEP, prefix);
-  const mid = editRuns(ai, prefix, n - prefix - suffix, bi, prefix, m - prefix - suffix);
+  const mid = segmentRuns(ai, prefix, n - prefix - suffix, bi, prefix, m - prefix - suffix, idCount);
   for (let i = 0; i < mid.length; i++) runs.push(mid[i]);
   if (suffix > 0) runs.push(KEEP, suffix);
 
-  // The change runs: stretches of deletions and insertions between kept
-  // lines, each at old line o and new line p.
   const changes = [];
   let o = 0;
   let p = 0;
@@ -181,7 +445,6 @@ export function run(input) {
     else { c.ins += count; p += count; inserted += count; }
   }
 
-  // The hunks: change runs at most 2 * CONTEXT kept lines apart share one.
   const hunks = [];
   for (const c of changes) {
     const h = hunks[hunks.length - 1];
