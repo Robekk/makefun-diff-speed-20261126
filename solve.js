@@ -1,22 +1,37 @@
-// solve.js v3 — exact makefun-diff, anchor-banded greedy frontier.
+// solve.js — exact makefun-diff, anchor-banded greedy frontier, v3.
 //
-// Same rule as v1 (see its header). The speedup: lines that occur exactly
-// once in the old middle segment and once in the new one form anchor pairs;
-// chained in order they trace the alignment's diagonal drift. The greedy
-// frontier is then computed only inside a band around that drift (half-width
-// 56 diagonals plus the local drift), which cuts the D^2 frontier steps by
-// an order of magnitude on generated texts, whose edits are local. Two
-// safety nets keep the answer exact: if the winning path ever comes near
-// the band's edge, or the banded search cannot reach the end, the segment
-// is redone with the plain unbounded search (editRuns below); and a segment
-// with too few anchors uses the plain search directly.
+// The answer is makefun-diff 1.0.0's patch, byte for byte: lines are cut
+// after every \n (a \r belongs to its line; a last line without \n is a
+// line too); the common prefix and suffix are kept; between them runs
+// Myers's greedy search — on each diagonal keep the path reaching furthest
+// into the old text, a deletion wins a tie against an insertion, snakes
+// (runs of equal lines) are followed as far as they go — and the patch is
+// printed with up to 3 context lines per hunk side, runs at most 6 kept
+// lines apart merged, deletions before insertions inside a run, and a "%"
+// line after a line that ends its text with no newline.
+//
+// The speed: lines occurring exactly once in each middle segment form
+// anchor pairs; chained in order they trace the alignment's diagonal
+// drift. The greedy frontier is computed only inside a band around that
+// drift, which cuts the frontier work by an order of magnitude on texts
+// whose edits are local. Two changes over the previous version carry most
+// of the gain: the band's centre now glides linearly between anchors
+// instead of holding each anchor's diagonal across the whole span (a moved
+// block no longer inflates the band's width), and lines are interned in a
+// single string map instead of a sampled-hash bucket table.
+//
+// Exactness nets, unchanged in spirit: a trace whose winning path hugs the
+// band edge, or whose cells were competitively clipped near the leader, is
+// not trusted; the script's edit count must then equal the distance found
+// in a much wider band, and failing that the segment is redone with the
+// plain unbounded search. A segment with too few anchors uses the plain
+// search directly.
 
 const KEEP = 0;
 const DELETE = 1;
 const INSERT = 2;
 const DEAD = -3;
 const CONTEXT = 3;
-const BAND_W = 56;
 const EDGE = 8;
 
 function splitLines(text) {
@@ -29,32 +44,24 @@ function splitLines(text) {
 }
 
 function lineIds(a, b) {
-  // Interning by a sampled hash (length + head + tail characters) into
-  // buckets, with full string comparison inside a bucket: the hash only
-  // narrows the search, equality is always exact.
-  const buckets = new Map();
+  // One string map: V8 hashes each distinct line once, and repeat lookups
+  // hit the same interned string. Equality is the map's own, hence exact.
+  const ids = new Map();
   const ai = new Int32Array(a.length);
   const bi = new Int32Array(b.length);
   let next = 0;
-  const intern = (s) => {
-    const len = s.length;
-    let h = (len * 0x9e3779b1) >>> 0;
-    const head = Math.min(len, 6);
-    for (let i = 0; i < head; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x01000193) >>> 0;
-    for (let i = Math.max(head, len - 6); i < len; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x01000193) >>> 0;
-    const bucket = buckets.get(h);
-    if (bucket === undefined) {
-      const id = next++;
-      buckets.set(h, [s, id]);
-      return id;
-    }
-    for (let i = 0; i < bucket.length; i += 2) if (bucket[i] === s) return bucket[i + 1];
-    const id = next++;
-    bucket.push(s, id);
-    return id;
-  };
-  for (let i = 0; i < a.length; i++) ai[i] = intern(a[i]);
-  for (let i = 0; i < b.length; i++) bi[i] = intern(b[i]);
+  for (let i = 0; i < a.length; i++) {
+    const s = a[i];
+    let id = ids.get(s);
+    if (id === undefined) { id = next++; ids.set(s, id); }
+    ai[i] = id;
+  }
+  for (let i = 0; i < b.length; i++) {
+    const s = b[i];
+    let id = ids.get(s);
+    if (id === undefined) { id = next++; ids.set(s, id); }
+    bi[i] = id;
+  }
   return [ai, bi, next];
 }
 
@@ -132,8 +139,8 @@ function backtrack(pos, choice, foundD, foundK, at) {
  * false diagonal (their only partners sit hundreds of lines away), so the
  * chain accepts a candidate only when its diagonal stays within 48 of the
  * last accepted one — the true drift moves in small steps between dense
- * anchors. The starting diagonal is seeded from the median of the first 200
- * candidates so an early plateau cannot capture the chain. Returns the
+ * anchors. The starting diagonal is seeded from the median of the first
+ * 200 candidates so an early plateau cannot capture the chain. Returns the
  * chain, or null when anchors are too few or too skewed to trust.
  */
 function buildAnchors(ai, aOff, n, bi, bOff, m, idCount) {
@@ -172,12 +179,11 @@ function buildAnchors(ai, aOff, n, bi, bOff, m, idCount) {
 }
 
 /**
- * Band edges per old index around a chain's drift at half-width bandW:
- * lo[x] <= k <= hi[x]. Also builds, for the distance check, a per-row
- * window: the row of d edits sits near the chain position whose estimated
- * cumulative edits reach d, so the check only scans k within 200 of that
- * position's diagonal. A window that misses the true path makes the check
- * report a larger distance, which only costs a fallback — never correctness.
+ * Band edges per old index: lo[x] <= k <= hi[x]. The centre glides
+ * linearly from each anchor's diagonal to the next, so the half-width only
+ * has to cover the local deviation from that glide (bandW plus a small
+ * slack), never the whole drift between anchors. The glide starts at
+ * k = 0 for x = 0 and ends at kEnd = n - m for x = n.
  */
 function makeBand(chain, n, m, bandW) {
   const { ax, ay } = chain;
@@ -187,37 +193,35 @@ function makeBand(chain, n, m, bandW) {
   const kEnd = n - m;
   let glo = Infinity;
   let ghi = -Infinity;
-  const setBand = (x, kc, drift) => {
-    const half = bandW + drift + 6;
-    lo[x] = Math.ceil(kc - half);
-    hi[x] = Math.floor(kc + half);
-    if (lo[x] < glo) glo = lo[x];
-    if (hi[x] > ghi) ghi = hi[x];
+  const half = bandW + 6;
+  const glide = (x0, k0, x1, k1) => {
+    const span = x1 - x0;
+    for (let x = x0; x <= x1; x++) {
+      const kc = span === 0 ? k1 : k0 + ((k1 - k0) * (x - x0)) / span;
+      const l = Math.ceil(kc - half);
+      const h = Math.floor(kc + half);
+      lo[x] = l;
+      hi[x] = h;
+      if (l < glo) glo = l;
+      if (h > ghi) ghi = h;
+    }
   };
-  // Head: kc glides from 0 at x = 0 to the first anchor's diagonal.
-  const k0 = ax[0] - ay[0];
-  for (let x = 0; x <= ax[0]; x++) setBand(x, ax[0] === 0 ? k0 : (k0 * x) / ax[0], Math.abs(k0));
-  // Middle: kc holds each anchor's diagonal until the next anchor.
-  for (let s = 0; s + 1 < A; s++) {
-    const ks = ax[s] - ay[s];
-    const drift = Math.abs(ax[s + 1] - ay[s + 1] - ks);
-    for (let x = ax[s] + 1; x <= ax[s + 1]; x++) setBand(x, ks, drift);
-  }
-  // Tail: kc glides from the last anchor's diagonal to kEnd at x = n.
-  const kLast = ax[A - 1] - ay[A - 1];
-  const span = n - ax[A - 1];
-  for (let x = ax[A - 1] + 1; x <= n; x++) setBand(x, span === 0 ? kEnd : kLast + ((kEnd - kLast) * (x - ax[A - 1])) / span, Math.abs(kEnd - kLast));
+  glide(0, 0, ax[0], ax[0] - ay[0]);
+  for (let s = 0; s + 1 < A; s++) glide(ax[s], ax[s] - ay[s], ax[s + 1], ax[s + 1] - ay[s + 1]);
+  glide(ax[A - 1], ax[A - 1] - ay[A - 1], n, kEnd);
   return { lo, hi, glo, ghi };
-
 }
 
 /**
- * The banded trace search inside a prebuilt band. Returns the runs, or null
- * when the band must not be trusted (the end unreachable inside the band,
- * or the winning path hugging the band edge). Rows scan only the live
- * window: a cell with a live predecessor sits within one diagonal of the
- * previous row's live range, so scanning that range widened by two loses
- * nothing the global window would find.
+ * The banded trace search inside a prebuilt band. Returns the runs, or
+ * null when the band must not be trusted (the end unreachable inside the
+ * band, or the winning path hugging the band edge). Rows scan only the
+ * live window: a cell with a live predecessor sits within one diagonal of
+ * the previous row's live range, so scanning that range widened by two
+ * loses nothing the global window would find. A cell the band rejects is
+ * remembered when it lands near the row's leader: such a clip can hide a
+ * competitive path, so the caller then verifies the script's edit count
+ * against a wide-band distance before trusting it.
  */
 function bandedRuns(ai, aOff, n, bi, bOff, m, band) {
   const { lo, hi, glo, ghi } = band;
@@ -320,9 +324,9 @@ function bandedRuns(ai, aOff, n, bi, bOff, m, band) {
 /**
  * The shortest edit count inside a prebuilt band, frontier only (two rows,
  * no trace). Infinity when the end is unreachable inside the band. Used as
- * an independent check on a traced banded script: a script is accepted only
- * when its edit count equals the distance found in a much wider band. Rows
- * scan only the live window, as in the trace search.
+ * an independent check on a traced banded script: a script is accepted
+ * only when its edit count equals the distance found in a much wider
+ * band. Rows scan only the live window, as in the trace search.
  */
 function bandDistance(ai, aOff, n, bi, bOff, m, band) {
   const { lo, hi, glo, ghi } = band;
@@ -348,8 +352,6 @@ function bandDistance(ai, aOff, n, bi, bOff, m, band) {
     let anyLive = false;
     let nextLo = Infinity;
     let nextHi = -Infinity;
-    let rowLeader = -3;
-    let clipMax = -3;
     const kStart = winLo + (((winLo + d) & 1) !== 0 ? 1 : 0);
     for (let k = kStart; k <= winHi; k += 2) {
       const remPos = k > -d && k - 1 >= glo ? prev[k - 1 - glo] : DEAD;
@@ -388,10 +390,10 @@ function scriptEdits(runs) {
 function segmentRuns(ai, aOff, n, bi, bOff, m, idCount) {
   const chain = buildAnchors(ai, aOff, n, bi, bOff, m, idCount);
   if (chain === null) return editRuns(ai, aOff, n, bi, bOff, m);
-  const traceBand = makeBand(chain, n, m, 112);
+  const traceBand = makeBand(chain, n, m, 96);
   const traced = bandedRuns(ai, aOff, n, bi, bOff, m, traceBand);
   if (traced !== null && !traced.clipped) return traced.runs;
-  // The narrow band may have clipped a competitive path (or failed): verify
+  // The trace band may have clipped a competitive path (or failed): verify
   // against the distance in a much wider band before trusting any script.
   const checkBand = makeBand(chain, n, m, 256);
   const dist = bandDistance(ai, aOff, n, bi, bOff, m, checkBand);
