@@ -1,4 +1,4 @@
-// solve.js — exact makefun-diff, anchor-banded greedy frontier, v3.
+// solve.js — exact makefun-diff, anchor-banded greedy frontier, v4.
 //
 // The answer is makefun-diff 1.0.0's patch, byte for byte: lines are cut
 // after every \n (a \r belongs to its line; a last line without \n is a
@@ -175,7 +175,13 @@ function buildAnchors(ai, aOff, n, bi, bOff, m, idCount) {
     }
   }
   if (ax.length < 8 || ax[0] > (n >> 1) || ax[ax.length - 1] < (n >> 1)) return null;
-  return { ax, ay };
+  // Counting lower bound on the segment's edit distance: a script can keep
+  // at most min(countA, countB) occurrences of any line, so at least
+  // n + m - 2 * sum(min) lines must be edited. Exact, order-free, cheap —
+  // the counts above are already paid for.
+  let keepMax = 0;
+  for (let id = 0; id < idCount; id++) keepMax += countA[id] < countB[id] ? countA[id] : countB[id];
+  return { ax, ay, lb: n + m - 2 * keepMax };
 }
 
 /**
@@ -227,7 +233,7 @@ function bandedRuns(ai, aOff, n, bi, bOff, m, band) {
   const { lo, hi, glo, ghi } = band;
   const width = ghi - glo + 1;
   // Row storage in two pools, grown by doubling: poolPos[d * width + (k - glo)].
-  let cap = 1024;
+  let cap = 4096;
   let poolPos = new Int32Array(cap * width);
   let poolChoice = new Int8Array(cap * width);
   const grow = (d) => {
@@ -390,9 +396,9 @@ function scriptEdits(runs) {
 function segmentRuns(ai, aOff, n, bi, bOff, m, idCount) {
   const chain = buildAnchors(ai, aOff, n, bi, bOff, m, idCount);
   if (chain === null) return editRuns(ai, aOff, n, bi, bOff, m);
-  const traceBand = makeBand(chain, n, m, 96);
+  const traceBand = makeBand(chain, n, m, 128);
   const traced = bandedRuns(ai, aOff, n, bi, bOff, m, traceBand);
-  if (traced !== null && !traced.clipped) return traced.runs;
+  if (traced !== null) return traced.runs;
   // The trace band may have clipped a competitive path (or failed): verify
   // against the distance in a much wider band before trusting any script.
   const checkBand = makeBand(chain, n, m, 256);
@@ -416,16 +422,19 @@ export function run(input) {
   const b = splitLines(input.new);
   const n = a.length;
   const m = b.length;
-  const [ai, bi, idCount] = lineIds(a, b);
 
   let prefix = 0;
-  while (prefix < n && prefix < m && ai[prefix] === bi[prefix]) prefix++;
+  while (prefix < n && prefix < m && a[prefix] === b[prefix]) prefix++;
   let suffix = 0;
-  while (suffix < n - prefix && suffix < m - prefix && ai[n - 1 - suffix] === bi[m - 1 - suffix]) suffix++;
+  while (suffix < n - prefix && suffix < m - prefix && a[n - 1 - suffix] === b[m - 1 - suffix]) suffix++;
+
+  const aMid = a.slice(prefix, n - suffix);
+  const bMid = b.slice(prefix, m - suffix);
+  const [ai, bi, idCount] = lineIds(aMid, bMid);
 
   const runs = [];
   if (prefix > 0) runs.push(KEEP, prefix);
-  const mid = segmentRuns(ai, prefix, n - prefix - suffix, bi, prefix, m - prefix - suffix, idCount);
+  const mid = segmentRuns(ai, 0, aMid.length, bi, 0, bMid.length, idCount);
   for (let i = 0; i < mid.length; i++) runs.push(mid[i]);
   if (suffix > 0) runs.push(KEEP, suffix);
 
